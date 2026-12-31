@@ -33,10 +33,12 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 class DockerControl:
-    def __init__(self, name, root, target_dir, resources='Resources', sock='/var/run/docker.sock'):
+    def __init__(self, name, root, target_dir, resources='Resources', sock='/var/run/docker.sock', profile='direct'):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name):
             raise ControlError('Invalid target container name')
         self.sock, self.root, self.target_dir, self.resources = sock, str(root), str(PurePosixPath(target_dir)), resources
+        if profile not in ('direct','ich777'):raise ControlError('Unknown Docker target profile')
+        self.profile=profile
         self.api=""
         version=self.request("GET","/version")
         versions=(version.get("ApiVersion",""),version.get("MinAPIVersion","1.42"))
@@ -70,7 +72,23 @@ class DockerControl:
             dest=PurePosixPath(m.get('Destination','/'))
             if dest in (PurePosixPath(self.target_dir)/'ServerConfig.toml',PurePosixPath(self.target_dir)/self.resources) or PurePosixPath(self.target_dir) in dest.parents:
                 raise ControlError('Nested server mounts are not supported')
-        if config.get('WorkingDir')!=self.target_dir: raise ControlError('Target working directory must be the server directory')
+        if self.profile=='direct':
+            if config.get('WorkingDir')!=self.target_dir: raise ControlError('Target working directory must be the server directory')
+        else:
+            # Explicit opt-in for the reviewed ich777 wrapper, which cds to DATA_DIR
+            # and handles SIGTERM by sending exit through its tmux console.
+            image=config.get('Image','')
+            if not re.fullmatch(r'(?:ghcr\.io/|docker\.io/)?ich777/beamng-mp-server(?::[A-Za-z0-9_.-]+|@sha256:[0-9a-f]{64})?',image):
+                raise ControlError('ich777 profile requires the ich777 BeamNG-MP image')
+            if config.get('Entrypoint')!=['/opt/scripts/start.sh'] or config.get('Cmd') not in (None,[]):
+                raise ControlError('Unexpected ich777 startup command')
+            env=dict(item.split('=',1) for item in config.get('Env',[]) if '=' in item)
+            if self.target_dir!='/beamngmp' or env.get('DATA_DIR')!=self.target_dir or env.get('GAME_PARAMS','').strip() or env.get('ENABLE_WEBMANAGER')!='true':
+                raise ControlError('ich777 requires DATA_DIR=/beamngmp, empty GAME_PARAMS and ENABLE_WEBMANAGER=true')
+            if config.get('WorkingDir') not in ('','/',self.target_dir,None):
+                raise ControlError('Unexpected ich777 working directory')
+            if any(m.get('Destination')!=self.target_dir for m in mounts):
+                raise ControlError('ich777 profile does not support extra mounts or custom startup scripts')
         if any(item.split('=',1)[0].upper() in ('BEAMMP_MAP','BEAMMP_RESOURCEFOLDER','BEAMMP_RESOURCE_FOLDER') for item in config.get('Env',[])):
             raise ControlError('Remove BeamMP map/resource environment overrides first')
         return d['State']
@@ -81,13 +99,24 @@ class DockerControl:
         if self.stop_error: raise ControlError('Docker stop failed; inspect target manually')
         if state=='running' and s.get('Running') and not s.get('Paused') and not s.get('Restarting'):
             health=s.get('Health',{}).get('Status')
-            return 100 if health=='unhealthy' else 10 if health=='starting' else 20
+            if health=='unhealthy':return 100
+            if health=='starting':return 10
+            if self.profile=='ich777':
+                # Container PID 1 may be running an update or sleeping on failure.
+                # Require the actual BeamMP process, not just a healthy wrapper.
+                top=self.request('GET','/containers/'+self.id+'/top?ps_args=-eo%20pid%2Ccomm')
+                titles=top.get('Titles',[])
+                column=next((i for i,t in enumerate(titles) if t in ('COMMAND','CMD','COMM')),None)
+                if column is None:raise ControlError('Unexpected Docker process listing')
+                count=sum(1 for row in top.get('Processes',[]) if len(row)>column and row[column]=='BeamMP-Server')
+                if count!=1:return 10
+            return 20
         return 100 if state=='dead' else 40
     def stop(self):
         if self.status()!=20: raise ControlError('Target is not running normally')
         self.stop_error=False
         def stop():
-            try:self.request('POST','/containers/'+self.id+'/stop?t=-1',timeout=None)
+            try:self.request('POST','/containers/'+self.id+'/stop?t=-1'+('&signal=SIGTERM' if self.profile=='ich777' else ''),timeout=None)
             except Exception:self.stop_error=True
         self.worker=threading.Thread(target=stop,daemon=True);self.worker.start()
     def start(self):
@@ -221,7 +250,7 @@ def rpc(path,req):
 
 def main():
     root=Path(os.environ['SERVER_DIR']); mode=os.environ['CONTROLLER_MODE']; resources=os.getenv('SERVER_RESOURCES_SUBDIR','Resources')
-    if mode=='docker':backend=DockerControl(os.environ['TARGET_CONTAINER'],os.environ['TARGET_HOST_DIR'],os.environ['TARGET_CONTAINER_DIR'],resources)
+    if mode=='docker':backend=DockerControl(os.environ['TARGET_CONTAINER'],os.environ['TARGET_HOST_DIR'],os.environ['TARGET_CONTAINER_DIR'],resources,profile=os.getenv('TARGET_PROFILE','direct'))
     elif mode=='systemd':backend=SystemdControl(os.environ['TARGET_SERVICE'],root)
     else:raise ControlError('Invalid controller mode')
     controller=Controller(backend,root,resources)

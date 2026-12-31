@@ -95,6 +95,30 @@ class DockerContract(unittest.TestCase):
             with self.assertRaisesRegex(ControlError,'overrides'):b.status()
             info['Config']['Env']=[];info['Mounts'][0]['Source']='/wrong'
             with self.assertRaisesRegex(ControlError,'expected'):b.status()
+    def test_ich777_opt_in(self):
+        ident='b'*64;calls=[];processes=[['42','BeamMP-Server']]
+        info={'Id':ident,'Config':{'Image':'ghcr.io/ich777/beamng-mp-server','WorkingDir':'','Entrypoint':['/opt/scripts/start.sh'],'Cmd':None,'Env':['DATA_DIR=/beamngmp','GAME_PARAMS=','ENABLE_WEBMANAGER=true']},'Mounts':[{'Source':'/host/game','Destination':'/beamngmp','Type':'bind','RW':True}],'State':{'Status':'running','Running':True,'Pid':123}}
+        def request(self,method,path,timeout=15):
+            calls.append((method,path,timeout))
+            if path=='/version':return {'ApiVersion':'1.55','MinAPIVersion':'1.44'}
+            if '/top?' in path:return {'Titles':['PID','COMMAND'],'Processes':processes}
+            if '/stop?' in path:info['State']={'Status':'exited','Running':False,'Pid':0};return None
+            return info
+        with patch.object(DockerControl,'request',request):
+            with self.assertRaisesRegex(ControlError,'working directory'):DockerControl('beammp','/host/game','/beamngmp')
+            b=DockerControl('beammp','/host/game','/beamngmp',profile='ich777')
+            self.assertEqual(b.status(),20)
+            processes[:]=[['41','tail']]
+            self.assertEqual(b.status(),10)
+            processes[:]=[['42','BeamMP-Server']]
+            info['Config']['Env'][1]='GAME_PARAMS=--unknown'
+            with self.assertRaisesRegex(ControlError,'GAME_PARAMS'):b.status()
+            info['Config']['Env'][1]='GAME_PARAMS='
+            info['Config']['Image']='other/image'
+            with self.assertRaisesRegex(ControlError,'image'):b.status()
+            info['Config']['Image']='ghcr.io/ich777/beamng-mp-server'
+            b.stop();b.worker.join(2);self.assertEqual(b.status(),0)
+            self.assertIn(('POST','/containers/'+ident+'/stop?t=-1&signal=SIGTERM',None),calls)
     def test_systemd_contract(self):
         props='Id=beammp.service\nLoadState=loaded\nWorkingDirectory=/game\nSendSIGKILL=no\nKillMode=control-group\nTimeoutStopUSec=infinity\nType=exec\nActiveState=inactive\nMainPID=0\nControlPID=0\n'
         with patch.object(SystemdControl,'run',return_value=props) as run:

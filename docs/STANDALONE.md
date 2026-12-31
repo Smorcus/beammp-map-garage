@@ -86,3 +86,21 @@ Run the dashboard as an unprivileged user with that group, `SERVER_BACKEND=stand
 - [Docker Engine API 1.42](https://docs.docker.com/reference/api/engine/version/v1.42/)
 - [Docker stop and indefinite timeout](https://docs.docker.com/reference/cli/docker/container/stop/)
 - [systemd kill and graceful termination](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)
+
+## ich777 BeamNG-MP on Unraid (experimental compatibility profile)
+
+The startup scripts inspected from an existing installation use `DATA_DIR=/beamngmp`, change into that directory, retain an existing TOML file, and launch BeamMP under tmux when the web manager is enabled. They check for updates at every start; back up the entire server directory, including the binary and version marker, before the first test. The wrapper's SIGTERM handler sends the console command `exit` and waits; if shutdown hangs, the controller never forces a kill. Do not use the web manager or Docker UI to restart the server simultaneously.
+
+With a dedicated existing ich777 container, verified startup scripts and no custom scripts or alternate launch arguments, set in the standalone Compose environment:
+
+```dotenv
+TARGET_PROFILE=ich777
+TARGET_CONTAINER=BeamNG-MP
+TARGET_HOST_DIR=/mnt/user/gameservers/beammp
+TARGET_CONTAINER_DIR=/beamngmp
+SERVER_RESOURCES_SUBDIR=Resources
+PUID=99
+PGID=100
+```
+
+Substitute actual paths and ownership. The controller validates the image name, stock entrypoint, empty command and GAME_PARAMS, DATA_DIR, ENABLE_WEBMANAGER=true, and the single expected bind mount. It explicitly sends SIGTERM with infinite Docker stop timeout and uses Docker's process-list API to avoid mistaking the updater or wrapper for a running BeamMP server. This is a process check, not a game readiness guarantee. Custom scripts baked into a modified image or written into the container cannot be independently ruled out; the administrator must verify them. This profile is based on the observed startup scripts and still needs a live test. It does not install or change the ich777 container itself.
