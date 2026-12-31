@@ -185,19 +185,62 @@ class Mock:
     def status(self): return type(self).state
     def stop(self): type(self).state=0
     def start(self): type(self).state=20
-def amp(): return Mock() if DEMO else AMP()
+class Standalone:
+    def __init__(self):
+        from standalone import rpc
+        self.rpc=rpc
+        self.sock=os.getenv("CONTROL_SOCKET","/control/garage.sock")
+        self.identity=None
+    def call(self,op,**args):
+        try:return self.rpc(self.sock,dict(op=op,**args))
+        except Exception as e:
+            from standalone import ControlError
+            raise Error(str(e) if isinstance(e,ControlError) else "Standalone controller unavailable") from None
+    def inspect(self):
+        d=self.call("inspect")
+        st=ROOT.stat()
+        if d.get("resource_inode")!=[st.st_dev,st.st_ino]:
+            raise Error("Controller and dashboard are not using the same Resources directory")
+        identity=d.get("identity")
+        if not isinstance(identity,str) or (self.identity and self.identity!=identity):
+            raise Error("Standalone target identity changed")
+        self.identity=identity
+        if type(d.get("state")) is not int or not check_map(d.get("map")):
+            raise Error("Unexpected standalone status")
+        return d
+    def settings(self):
+        self.inspect()
+        return ("General.Map",)
+    def get(self,node):
+        if node!="General.Map":raise Error("Unknown standalone setting")
+        return self.inspect()["map"]
+    def set(self,node,value):
+        if node!="General.Map" or not check_map(value):raise Error("Invalid standalone map")
+        self.inspect()
+        self.call("set_map",map=value)
+        if self.get(node)!=value:raise Error("Standalone map readback mismatch")
+    def status(self):return self.inspect()["state"]
+    def stop(self):self.inspect();self.call("stop")
+    def start(self):self.inspect();self.call("start")
+def mode():
+    if DEMO:return "demo"
+    value=os.getenv("SERVER_BACKEND","amp").lower()
+    if value not in ("amp","standalone"):raise Error("Invalid SERVER_BACKEND")
+    return value
+def amp():
+    return Mock() if DEMO else Standalone() if mode()=="standalone" else AMP()
 def wait_state(a,target):
-    end=time.monotonic()+int(os.getenv("AMP_WAIT_SECONDS","180"))
+    end=time.monotonic()+int(os.getenv("STANDALONE_WAIT_SECONDS","660") if isinstance(a,Standalone) else os.getenv("AMP_WAIT_SECONDS","180"))
     last=None
     while time.monotonic()<end:
         s=a.status()
         if s!=last:
-            log.info("AMP state: %s (waiting for %s)",s,target)
+            log.info("Server state: %s (waiting for %s)",s,target)
             last=s
         if s==target:return
-        if s==100: raise Error("AMP reports failed state")
+        if s==100: raise Error("Server reports failed state")
         time.sleep(2)
-    raise Error("AMP did not reach expected state; no forced kill performed")
+    raise Error("Server did not reach expected state; no forced kill performed")
 
 def safe_stop(a):
     from datetime import datetime, timezone, timedelta
@@ -292,7 +335,9 @@ def safe_stop(a):
     raise Error("AMP did not confirm shutdown")
 
 def current(a,nodes):
-    v=a.get(nodes[0]); c=a.get(nodes[1])
+    v=a.get(nodes[0])
+    if len(nodes)==1:return v
+    c=a.get(nodes[1])
     return c if v=="{{CustomMap}}" else v
 def profiles(): return load(DATA/"profiles.json",{})
 def move_to(name,active):
@@ -311,12 +356,17 @@ def desired(mapid,maps,mods):
     if not want<=valid: raise Error("Profile contains missing or invalid ZIPs")
     return m,want
 def restore(a,j):
+    if isinstance(a,Standalone) and (j.get("backend")!="standalone" or j.get("identity")!=a.inspect()["identity"]):
+        raise Error("Standalone transaction target mismatch")
+    if not isinstance(a,Standalone) and j.get("backend")=="standalone":
+        raise Error("Cannot recover standalone transaction through AMP")
     s=a.status()
     if s==20: safe_stop(a)
-    elif s!=0: raise Error("Cannot safely restore while AMP is transitioning")
+    elif s!=0: raise Error("Cannot safely restore while server is transitioning")
     if a.status()!=0: raise Error("Server no longer stopped")
     for name,active in j["files"].items(): move_to(name,active)
-    a.set(j["nodes"][1],j["old"][1]); a.set(j["nodes"][0],j["old"][0])
+    if len(j["nodes"])==2:a.set(j["nodes"][1],j["old"][1])
+    a.set(j["nodes"][0],j["old"][0])
     if j["running"]: a.start(); wait_state(a,20)
     (DATA/"transaction.json").unlink()
 def switch(mapid,actor):
@@ -326,8 +376,9 @@ def switch(mapid,actor):
     a=amp(); nodes=a.settings(); state=a.status()
     if state not in (0,20): raise Error("Server is transitioning; try again later")
     old=[a.get(n) for n in nodes]
-    if not check_map(old[1] if old[0]=="{{CustomMap}}" else old[0]): raise Error("Current map setting is unexpected; check AMP instance")
+    if not check_map(old[1] if len(old)==2 and old[0]=="{{CustomMap}}" else old[0]): raise Error("Current map setting is unexpected; check server configuration")
     j={"nodes":nodes,"old":old,"running":state==20,"files":{x["name"]:x["active"] for x in mods}}
+    if isinstance(a,Standalone):j.update(backend="standalone",identity=a.identity)
     atomic(DATA/"transaction.json",j)
     try:
         stage="Shutdown"
@@ -339,7 +390,8 @@ def switch(mapid,actor):
         for name in j["files"]: move_to(name,name in want)
         stage="Map configuration"
         log.info("SWITCH: %s",stage)
-        if m["kind"]=="Custom" or mapid.split("/")[2] not in TEMPLATE_STOCK:
+        if len(nodes)==1:a.set(nodes[0],mapid)
+        elif m["kind"]=="Custom" or mapid.split("/")[2] not in TEMPLATE_STOCK:
             a.set(nodes[1],mapid); a.set(nodes[0],"{{CustomMap}}")
         else: a.set(nodes[0],mapid)
         if current(a,nodes)!=mapid: raise Error("Map readback failed")
@@ -351,9 +403,10 @@ def switch(mapid,actor):
     except Exception as e:
         log.warning("SWITCH FAILED at %s: %s",stage,str(e)[:400])
         try: restore(a,j); audit(actor+" switch rolled back")
-        except Exception: raise Error("Switch failed; automatic rollback incomplete. Use administrator recovery after AMP stabilizes.") from None
+        except Exception: raise Error("Switch failed; automatic rollback incomplete. Use administrator recovery after the server stabilizes.") from None
         raise Error("Switch failed; previous map and ZIP state restored: "+str(e)) from None
 def init():
+    mode()
     admin=os.getenv("ADMIN_PASSWORD","")
     family=os.getenv("FAMILY_PASSWORD","")
     if len(admin)<12 or admin.startswith("replace-with-") or (family and (len(family)<12 or family==admin or family.startswith("replace-with-"))):
@@ -420,7 +473,7 @@ class Handler(BaseHTTPRequestHandler):
                         status={"state":st,"current":cur,"verified":True}
                     except Exception as e: status={"verified":False,"error":str(e)}
                     # Show only map metadata, never AMP credentials/config dump.
-                    return self.reply(200,{"role":role,"demo":DEMO,"maps":maps,"mods":mods,"profiles":profiles(),"status":status,"pending":(DATA/"transaction.json").exists()})
+                    return self.reply(200,{"role":role,"demo":DEMO,"backend":mode(),"maps":maps,"mods":mods,"profiles":profiles(),"status":status,"pending":(DATA/"transaction.json").exists()})
             if p=="/api/preview":
                 mid=parse_qs(u.query).get("id",[""])[0]
                 with LOCK:
@@ -506,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
                     j=load(DATA/"transaction.json",None)
                     if not j:raise Error("No pending transaction")
                     a=amp()
-                    if tuple(j["nodes"])!=tuple(a.settings()):raise Error("AMP nodes changed; manual recovery needed")
+                    if tuple(j["nodes"])!=tuple(a.settings()):raise Error("Server configuration nodes changed; manual recovery needed")
                     restore(a,j); audit(role+" recovered transaction")
                 else:return self.reply(404,{"error":"Not found"})
             return self.reply(200,{"ok":True})

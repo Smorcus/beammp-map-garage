@@ -12,8 +12,8 @@ async function refresh(){
 }
 function render(){
  const s=snapshot, st=s.status;
- $('mode').textContent=s.demo?'Demo mode · no live server':'Live · '+s.role+' access';
- $('state').textContent=st.verified?({0:'Server stopped',20:'Server ready'}[st.state]||'Server transitioning ('+st.state+')'):'AMP not verified';
+ $('mode').textContent=s.demo?'Demo mode · no live server':'Live · '+(s.backend==='standalone'?'Standalone':'AMP')+' · '+s.role+' access';
+ $('state').textContent=st.verified?({0:'Server stopped',20:s.backend==='standalone'?'Server running':'Server ready'}[st.state]||'Server transitioning ('+st.state+')'):'Server not verified';
  $('current').textContent=s.maps.find(m=>m.id===st.current)?.title||st.current||'Not connected';
  $('statusDetail').textContent=st.error||'Map configuration verified';
  $('admin').hidden=false;$('uploadTools').hidden=s.role!=='admin';$('garageTools').classList.toggle('familyTools',s.role!=='admin');$('recover').hidden=s.role!=='admin'||!s.pending;
@@ -59,7 +59,7 @@ $('logout').onclick=async()=>{await api('logout',{});location.reload()};
 $('refresh').onclick=()=>refresh();$('search').oninput=renderMaps;
 document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;document.querySelectorAll('[data-filter]').forEach(x=>x.classList.toggle('selected',x===b));renderMaps()});
 $('cancel').onclick=()=>$('confirm').close();
-$('confirmSwitch').onclick=()=>{$('confirm').close();action(()=>api('switch',{map:selected.id,confirm:true}),'Switching map — waiting for AMP to stop, configure and start…')};
+$('confirmSwitch').onclick=()=>{$('confirm').close();action(()=>api('switch',{map:selected.id,confirm:true}),'Switching map — waiting for server shutdown, configuration and startup…')};
 $('profileMap').onchange=renderMods;
 $('modSearch').oninput=filterMods;
 $('enableMods').onclick=()=>{for(const c of $('mods').querySelectorAll('input'))if(!c.disabled&&c.dataset.addon==='1')c.checked=true};

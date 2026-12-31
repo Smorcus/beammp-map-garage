@@ -2,8 +2,12 @@
 
 ![Map Garage icon](assets/icon.svg)
 
-**Status: v0.1.0-beta.1 release candidate.** Independent project, not affiliated with BeamMP, BeamNG, CubeCoders or Unraid. Read the [security guidance](SECURITY.md) before a live install.
+**Status: v0.1.0-beta.1 published; standalone backend under development.** Independent project, not affiliated with BeamMP, BeamNG, CubeCoders or Unraid. Read the [security guidance](SECURITY.md) before a live install.
 A small, self-hosted map and mod dashboard for privately managed BeamMP servers. It runs beside CubeCoders AMP, not inside it. No external web service, Docker socket, SSH, or public-facing account is needed.
+
+## Server management modes
+
+AMP remains the default. An experimental standalone controller supports dedicated Docker containers and native systemd services without AMP. See [standalone setup, limitations and security requirements](docs/STANDALONE.md). This new mode has not yet been exercised with a live BeamMP server.
 
 ## What it does
 - Lists stock maps from the documented BeamMP map paths; optionally discovers additional official maps and images from a read-only BeamNG game levels ZIP directory.

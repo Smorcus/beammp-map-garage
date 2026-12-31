@@ -1,7 +1,7 @@
 name: Test
 on:
   push:
-    branches: [main]
+    branches: [main, standalone-preview]
   pull_request:
 permissions:
   contents: read
@@ -17,3 +17,5 @@ jobs:
       - run: node --check static/app.js
       - run: docker build --tag beammp-map-garage:ci .
       - run: bash scripts/smoke-docker.sh beammp-map-garage:ci
+
+      - run: bash scripts/smoke-standalone.sh beammp-map-garage:ci

@@ -1,3 +1,9 @@
+# Unreleased — standalone preview
+
+- Add optional fixed-target standalone controller for Docker and systemd, preserving the existing AMP backend.
+- Support direct TOML map changes with stopped-state and readback checks, local socket isolation, and target-bound rollback.
+- Add standalone tests and deployment instructions. Live standalone BeamMP validation is pending.
+
 # Changelog
 
 ## 0.1.0-beta.1 (unreleased)
