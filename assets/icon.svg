@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Map Garage">
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#161b24" stroke="#344052" stroke-width="6"/>
+  <path d="M44 111 128 50l84 61v87H44z" fill="#273344" stroke="#f4a544" stroke-width="9" stroke-linejoin="round"/>
+  <path d="M72 194v-64h112v64" fill="#141a22" stroke="#f4a544" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M103 194 119 130h18l16 64" fill="#718094"/>
+  <path d="M128 138v13m0 9v15m0 9v10" stroke="#f6f8fb" stroke-width="4" stroke-linecap="round"/>
+</svg>

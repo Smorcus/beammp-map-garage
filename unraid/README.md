@@ -1,0 +1,2 @@
+# Unraid template staging
+These files are prepared for an administrator to place into a dedicated public Community Apps template repository. The app repository and tagged GHCR image must be public first. Copy the MIT LICENSE to the template repository root along with ca_profile.xml and beammp-map-garage.xml. Review the profile, paths and permissions, run the Community Apps Validate and Scan steps and submit through https://ca.unraid.net/submit. Do not submit until image availability and the actual Unraid installation are verified.

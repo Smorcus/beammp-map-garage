@@ -1,0 +1,19 @@
+services:
+  beammp-map-manager:
+    build: .
+    container_name: beammp-map-manager
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    env_file: .env
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${WEB_PORT:-8097}:8080"
+    volumes:
+      - "${BEAMMP_RESOURCES}:/resources"
+      - "${MANAGER_DATA}:/data"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
