@@ -87,18 +87,27 @@ class LogCursor:
     """
     def __init__(self,path):
         self.path=Path(path)
-        fd=self.open()
+        # Keep the original inode alive until this stop attempt is finished.
+        # Closing and reopening would allow an unlinked inode to be reused.
+        self.fd=self.open()
         try:
-            s=os.fstat(fd);self.identity=(s.st_dev,s.st_ino);self.offset=s.st_size
-            self.anchor=os.pread(fd,min(256,self.offset),max(0,self.offset-256))
+            s=os.fstat(self.fd);self.identity=(s.st_dev,s.st_ino);self.offset=s.st_size
+            self.anchor=os.pread(self.fd,min(256,self.offset),max(0,self.offset-256))
             if len(self.anchor)!=min(256,self.offset):raise ControlError("Server log changed")
-        finally:os.close(fd)
+        except Exception:
+            self.close();raise
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd);self.fd=None
+    def __enter__(self):return self
+    def __exit__(self,*args):self.close()
     def open(self):
         fd=os.open(self.path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd);raise ControlError("Server log is not a regular file")
         return fd
     def marker(self):
+        if self.fd is None:raise ControlError("Server log baseline closed")
         fd=self.open()
         try:
             s=os.fstat(fd)
@@ -264,16 +273,24 @@ class DockerControl:
             except Exception:
                 self.stop_detail="Graceful stop pending; cannot establish fresh log/process baseline"
                 log.warning("Cannot establish shutdown log/process baseline; fallback disabled")
+            if not signature and self.log_cursor:
+                self.log_cursor.close();self.log_cursor=None
         def stop_request():
             try:self.request('POST','/containers/'+self.id+'/stop?t=-1'+('&signal=SIGTERM' if self.profile=='ich777' else ''),timeout=None)
             except Exception:self.stop_error=True
         def supervise():
             started=time.time_ns();deadline=time.monotonic()+self.stop_wait
             request=threading.Thread(target=stop_request,daemon=True)
-            request.start()
-            if signature:self.monitor_shutdown(request,signature,started,deadline)
+            try:
+                request.start()
+                if signature:self.monitor_shutdown(request,signature,started,deadline)
+            finally:self.log_cursor.close()
             request.join()
-        self.worker=threading.Thread(target=supervise if signature else stop_request,daemon=True);self.worker.start()
+        self.worker=threading.Thread(target=supervise if signature else stop_request,daemon=True)
+        try:self.worker.start()
+        except Exception:
+            if self.log_cursor:self.log_cursor.close()
+            raise
     def start(self):
         if self.status()!=0:raise ControlError('Target not stopped')
         self.stop_error=False;self.stop_detail=None

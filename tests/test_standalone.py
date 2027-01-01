@@ -186,19 +186,19 @@ class ShutdownFallbackTests(unittest.TestCase):
 
     def test_server_log_cursor_rejects_replay_rotation_and_truncation(self):
         from standalone import LogCursor
-        from datetime import datetime
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"Server.log"
             fresh="\n".join(line.split(" ",1)[1] for line in self.lines().splitlines())+"\n"
             p.write_text(fresh)
-            cursor=LogCursor(p)
-            self.assertIsNone(cursor.marker()) # old sequence, even if Docker replays it
-            with p.open("a") as f:f.write(fresh)
-            self.assertEqual(cursor.marker()[1],"[31/12/26 17:58:26] [INFO] Shutdown.")
-            p.write_text("short")
-            with self.assertRaises(ControlError):cursor.marker()
-            p.unlink();p.write_text(fresh*2)
-            with self.assertRaises(ControlError):cursor.marker()
+            with LogCursor(p) as cursor:
+                self.assertIsNone(cursor.marker()) # old sequence, even if Docker replays it
+                with p.open("a") as f:f.write(fresh)
+                self.assertEqual(cursor.marker()[1],"[31/12/26 17:58:26] [INFO] Shutdown.")
+                p.write_text("short")
+                with self.assertRaises(ControlError):cursor.marker()
+                p.unlink();p.write_text(fresh*2)
+                with self.assertRaises(ControlError):cursor.marker()
+            with self.assertRaises(ControlError):cursor.marker() # closed baseline cannot be reused
             p.unlink();p.symlink_to(Path(d)/"missing")
             with self.assertRaises(OSError):LogCursor(p)
     def test_opt_in_restricted_to_ich777(self):
