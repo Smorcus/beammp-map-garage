@@ -32,5 +32,24 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin
           docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image:$tag" .
           bash scripts/smoke-docker.sh "$image:$tag"
+          bash scripts/smoke-standalone.sh "$image:$tag"
+          bash scripts/smoke-ich777-fallback.sh "$image:$tag"
           docker push "$image:$tag"
           docker logout ghcr.io
+
+  anonymous-pull:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the public image and revision on a fresh runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          docker pull "$image"
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")"
+          test "$revision" = "$GITHUB_SHA"
+          docker image inspect --format '{{json .RepoDigests}}' "$image"

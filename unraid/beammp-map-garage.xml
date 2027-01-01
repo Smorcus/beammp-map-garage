@@ -1,17 +1,17 @@
 <Container version="2">
   <Name>beammp-map-garage</Name>
-  <Repository>ghcr.io/smorcus/beammp-map-garage:v0.1.0-beta.1</Repository>
+  <Repository>ghcr.io/smorcus/beammp-map-garage:v0.2.0-beta.1</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <Support>https://github.com/Smorcus/beammp-map-garage/issues</Support>
   <Project>https://github.com/Smorcus/beammp-map-garage</Project>
-  <Overview>A local web dashboard for BeamMP servers managed by AMP. Browse maps, inspect installed ZIP archives, select per-map client mods, and request verified stop/configure/start operations through AMP. Family accounts can change maps and installed client ZIP selections without receiving AMP credentials. Start in isolated demo mode. This is an independent beta project; BeamMP and AMP are required separately for live mode. Do not expose the dashboard to the public Internet.</Overview>
+  <Overview>A local web dashboard for BeamMP servers. This single-container template supports isolated demo and live AMP mode. For standalone Docker servers, follow the separate two-service Compose guide in the project README; the web dashboard must not mount the Docker socket. Browse maps, inspect installed ZIP archives, select per-map client mods, and request verified stop/configure/start operations through AMP. Family accounts can change maps and installed client ZIP selections without receiving AMP credentials. Start in isolated demo mode. This is an independent beta project; BeamMP and AMP are required separately for this template's live mode. Before starting, create the two empty demo folders and make them writable by the configured UID/GID (default 99:100); see the project setup guide. Do not expose the dashboard to the public Internet.</Overview>
   <Category>GameServers: Tools:Utilities</Category>
   <Beta>true</Beta>
-  <Icon>https://raw.githubusercontent.com/Smorcus/beammp-map-garage/main/assets/icon.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/Smorcus/beammp-map-garage/v0.2.0-beta.1/assets/icon.svg</Icon>
   <WebUI>http://[IP]:[PORT:8080]</WebUI>
-  <ExtraParams>--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --user 1000:1000</ExtraParams>
+  <ExtraParams>--read-only --tmpfs /tmp --security-opt=no-new-privileges:true --cap-drop=ALL --user 99:100</ExtraParams>
   <Config Name="Web UI port" Target="8080" Default="8097" Mode="tcp" Description="LAN dashboard port." Type="Port" Display="always" Required="true" Mask="false"/>
   <Config Name="Resources folder" Target="/resources" Default="/mnt/user/appdata/beammp-map-garage/demo-resources" Mode="rw" Description="For demo mode use a dedicated empty folder; in live mode point this to the BeamMP Resources folder containing Client. Never mount the entire AMP or Unraid filesystem." Type="Path" Display="always" Required="true" Mask="false"/>
   <Config Name="Garage data" Target="/data" Default="/mnt/user/appdata/beammp-map-garage/data" Mode="rw" Description="Persistent profiles, transaction recovery and audit log; make writable by the configured UID/GID." Type="Path" Display="always" Required="true" Mask="false"/>

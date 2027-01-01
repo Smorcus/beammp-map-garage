@@ -24,7 +24,7 @@ docker inspect BeamMP --format '{{range .Mounts}}{{println .Source "->" .Destina
 
 Replace example paths and names below with the actual values. Do not use the AMP paths.
 
-Clone the source and use `compose.standalone.yaml` (not the AMP compose file). Copy `.env.example` to `.env` and set the dashboard passwords, PUID/PGID matching the Resources owner, trusted BIND_IP, a free WEB_PORT, and:
+Download or clone the source at the v0.2.0-beta.1 tag and use `compose.standalone.yaml` (not the AMP compose file). On conventional Linux, substitute your server and manager directories (for example /srv/beammp and /srv/map-garage) for the Unraid example paths. Copy `.env.example` to `.env` and set the dashboard passwords, PUID/PGID matching the Resources owner, trusted BIND_IP, a free WEB_PORT, and:
 
 ```dotenv
 DEMO_MODE=0
@@ -38,6 +38,7 @@ GARAGE_CONTROL_DIR=/mnt/user/appdata/beammp-map-garage/control
 PUID=1000
 PGID=1000
 STANDALONE_WAIT_SECONDS=660
+GARAGE_IMAGE=ghcr.io/smorcus/beammp-map-garage:v0.2.0-beta.1
 ```
 
 Create the new empty directories, substituting your real group and UID. The control directory must be root-owned and not writable by the dashboard.
@@ -46,11 +47,12 @@ Create the new empty directories, substituting your real group and UID. The cont
 install -d -m 0700 -o 1000 -g 1000 /mnt/user/appdata/beammp-map-garage/standalone-data
 install -d -m 0750 -o root -g 1000 /mnt/user/appdata/beammp-map-garage/control
 chmod 600 .env
-docker compose -f compose.standalone.yaml up -d --build
+docker compose -f compose.standalone.yaml pull
+docker compose -f compose.standalone.yaml up -d --no-build
 docker compose -f compose.standalone.yaml logs --tail=30
 ```
 
-The standalone compose builds both components from the same source. Do not use the old published AMP-only beta image for standalone. The dashboard should report Standalone and the correct current map. If it does not, resolve the controller error first. Switch with no players connected, inspect the server config and logs, and test joining a stock map and a known custom map. Do not run this controller and AMP simultaneously.
+The commands above pull the same pinned release image for both components; check the release's Publish container workflow if the tag is not yet available. To build from reviewed source instead, omit GARAGE_IMAGE (local image default), then use `docker compose -f compose.standalone.yaml up -d --build`. Do not use the old v0.1.0-beta.1 AMP-only image for standalone. The dashboard should report Standalone and the correct current map. If it does not, resolve the controller error first. Switch with no players connected, inspect the server config and logs, and test joining a stock map and a known custom map. Do not run this controller and AMP simultaneously.
 
 ## Native Linux service (systemd, experimental)
 
@@ -103,7 +105,7 @@ PUID=99
 PGID=100
 ```
 
-Substitute actual paths and ownership. The controller validates the image name, stock entrypoint, empty command and GAME_PARAMS, DATA_DIR, ENABLE_WEBMANAGER=true, and the single expected bind mount. It explicitly sends SIGTERM with infinite Docker stop timeout and uses Docker's process-list API to avoid mistaking the updater or wrapper for a running BeamMP server. This is a process check, not a game readiness guarantee. Custom scripts baked into a modified image or written into the container cannot be independently ruled out; the administrator must verify them. This profile is based on the observed startup scripts. A real Unraid ich777 deployment running BeamMP 3.9.3 validated detection, graceful-stop delivery, timeout/journal preservation, and administrator recovery after a manual container kill. The new automatic workaround still needs an end-to-end test on that real server. This profile does not install or change the ich777 container itself.
+Substitute actual paths and ownership. The controller validates the image name, stock entrypoint, empty command and GAME_PARAMS, DATA_DIR, ENABLE_WEBMANAGER=true, and the single expected bind mount. It explicitly sends SIGTERM with infinite Docker stop timeout and uses Docker's process-list API to avoid mistaking the updater or wrapper for a running BeamMP server. This is a process check, not a game readiness guarantee. Custom scripts baked into a modified image or written into the container cannot be independently ruled out; the administrator must verify them. This profile is based on the observed startup scripts. A real Unraid ich777 deployment running BeamMP 3.9.3 validated detection, graceful-stop delivery, timeout/journal preservation, and administrator recovery after a manual container kill. The revised controller with the optional workaround enabled subsequently completed a live map change, restart and game-client join on that server. Generic Docker and systemd were tested with simulated targets; not every server image or live custom ZIP/profile combination has been verified. This profile does not install or change the ich777 container itself.
 
 ### Optional verified-shutdown fallback (ich777 only)
 
