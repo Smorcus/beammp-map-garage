@@ -126,3 +126,81 @@ class DockerContract(unittest.TestCase):
             b.start();run.assert_called_with('start','--no-block')
             run.return_value=props.replace('SendSIGKILL=no','SendSIGKILL=yes')
             with self.assertRaises(ControlError):b.status()
+
+class ShutdownFallbackTests(unittest.TestCase):
+    """The exact shutdown observed on Boonana; simulate time, never kill a process."""
+    def lines(self,stamp="2026-12-31T22:58:27.100000000Z"):
+        prefix="[31/12/26 17:58:26] [INFO] "
+        lines=["> exit",prefix+"gracefully shutting down",
+               prefix+"please wait while all subsystems are shutting down..."]
+        lines += [prefix+f"Subsystem {i}/9 shutting down" for i in range(1,10)]
+        lines += [prefix+"If this takes too long, you can press Ctrl+C repeatedly to force a shutdown.",prefix+"Shutdown."]
+        return "\n".join(stamp+" "+line for line in lines)+"\n"
+
+    def test_timestamp_and_stream_parsing(self):
+        from standalone import docker_log_stamp,log_text,shutdown_marker
+        fresh=self.lines()
+        stamp=docker_log_stamp(fresh.splitlines()[0])[0]
+        start=stamp-1;now=stamp+1
+        self.assertEqual(shutdown_marker(fresh,start,now),(stamp,"[31/12/26 17:58:26] [INFO] Shutdown."))
+        self.assertIsNone(shutdown_marker(fresh,stamp,now))  # same nanosecond isn't fresh
+        self.assertIsNone(shutdown_marker(fresh,start,stamp-1))  # future clock
+        self.assertIsNone(shutdown_marker(fresh.replace("> exit","[CHAT] > exit"),start,now))
+        self.assertIsNone(shutdown_marker(fresh.replace("Subsystem 4/9 shutting down","Subsystem 5/9 shutting down"),start,now))
+        self.assertIsNone(shutdown_marker(fresh.replace("Shutdown.","Shutdown pending"),start,now))
+        self.assertIsNone(shutdown_marker(fresh.replace("[INFO] Shutdown.","[CHAT] Shutdown."),start,now))
+        self.assertIsNone(shutdown_marker(fresh+fresh.splitlines()[0]+"\n",start,now))  # later exit supersedes marker
+        self.assertIsNone(shutdown_marker(fresh+fresh.splitlines()[1].replace("gracefully shutting down","BeamMP Server v3.9.3")+"\n",start,now))
+        payload=fresh.encode()
+        def frame(p,stream=1):return bytes([stream,0,0,0])+len(p).to_bytes(4,"big")+p
+        self.assertEqual(log_text(frame(payload[:13])+frame(b"ignore",2)+frame(payload[13:]),False),fresh)
+        self.assertEqual(log_text(payload,True),fresh)
+        with self.assertRaises(ControlError):log_text(frame(payload)[:-1],False)
+
+    def test_fallback_requires_current_identity_and_full_grace(self):
+        from standalone import DockerControl
+        for scenario,expected in (("fresh",1),("missing",0),("changed_pid",0),("changed_at_recheck",0),("natural_exit",0),("deadline",0),("marker_lost",0),("unreadable",0),("kill_error",1)):
+            with self.subTest(scenario=scenario):
+                b=object.__new__(DockerControl);b.id="a"*64;b.stop_detail=None
+                signature=("2026-12-31T22:55:11Z",10,"42")
+                clock=[0];kills=[];checks=[0]
+                class Pending:
+                    def is_alive(self):return not (scenario=="natural_exit" and clock[0]>=58) and not kills
+                def sig():
+                    checks[0]+=1
+                    if scenario=="changed_pid" and clock[0]>=20:return (*signature[:2],"43")
+                    if scenario=="changed_at_recheck" and clock[0]>=60 and checks[0]>31:return (*signature[:2],"43")
+                    return signature
+                def marker(start):
+                    if scenario=="unreadable":raise OSError("logs unavailable")
+                    if scenario=="missing" or scenario=="marker_lost" and clock[0]>=58:return None
+                    return 123
+                def req(method,path):
+                    self.assertEqual((method,path),("POST","/containers/"+b.id+"/kill?signal=SIGKILL"))
+                    kills.append(clock[0])
+                    if scenario=="kill_error":raise ControlError("kill failed")
+                with patch.object(b,"signature",side_effect=sig),patch.object(b,"fresh_marker",side_effect=marker),patch.object(b,"request",side_effect=req),patch("standalone.time.monotonic",side_effect=lambda:clock[0]),patch("standalone.time.sleep",side_effect=lambda n:clock.__setitem__(0,clock[0]+n)):
+                    b.monitor_shutdown(Pending(),signature,0,60 if scenario=="deadline" else 120)
+                self.assertEqual(len(kills),expected)
+                if expected:self.assertGreaterEqual(kills[0],60)
+
+    def test_server_log_cursor_rejects_replay_rotation_and_truncation(self):
+        from standalone import LogCursor
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"Server.log"
+            fresh="\n".join(line.split(" ",1)[1] for line in self.lines().splitlines())+"\n"
+            p.write_text(fresh)
+            cursor=LogCursor(p)
+            self.assertIsNone(cursor.marker()) # old sequence, even if Docker replays it
+            with p.open("a") as f:f.write(fresh)
+            self.assertEqual(cursor.marker()[1],"[31/12/26 17:58:26] [INFO] Shutdown.")
+            p.write_text("short")
+            with self.assertRaises(ControlError):cursor.marker()
+            p.unlink();p.write_text(fresh*2)
+            with self.assertRaises(ControlError):cursor.marker()
+            p.unlink();p.symlink_to(Path(d)/"missing")
+            with self.assertRaises(OSError):LogCursor(p)
+    def test_opt_in_restricted_to_ich777(self):
+        with self.assertRaisesRegex(ControlError,"only supported"):
+            DockerControl("beammp","/host/game","/game",shutdown_fallback=True)

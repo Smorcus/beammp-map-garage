@@ -18,13 +18,80 @@ TEMPLATE_STOCK=set(STOCK)
 STOCK["snowy_mountain"]="Snowy Mountain"
 DEMO=os.getenv("DEMO_MODE","1")=="1"
 LIMIT=int(os.getenv("MAX_UPLOAD_MB","4096"))*1024*1024
-LOCK=threading.RLock()
+# Only one transaction/catalog mutation at a time. A plain Lock can be
+# acquired by the HTTP admission handler and released by the job worker.
+LOCK=threading.Lock()
+SESSION_LOCK=threading.Lock()
+META_LOCK=threading.Lock()
+JOB=None
+STATE_CACHE=None
 SESSIONS={}
 ATTEMPTS={}
 MAP_RE=re.compile(r"^/levels/([A-Za-z0-9_. -]+)/info\.json$")
 ZIP_RE=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. ()-]{0,180}\.zip$",re.I)
 log=logging.getLogger("map-manager")
 class Error(Exception): pass
+class Busy(Error): pass
+
+def claim():
+    if (operation() or {}).get("active") or not LOCK.acquire(timeout=0.5):raise Busy("Garage busy; wait for the current operation or refresh")
+
+def operation():
+    with META_LOCK:return dict(JOB) if JOB else None
+
+def phase(message):
+    with META_LOCK:
+        if JOB and JOB["active"]:JOB["phase"]=message
+
+def start_job_locked(fn,label):
+    """Caller has claimed LOCK. On success the worker owns its release."""
+    global JOB
+    with META_LOCK:
+        JOB={"id":secrets.token_hex(12),"active":True,"phase":label,"ok":None,"message":None}
+        accepted=dict(JOB)
+    def run():
+        ok,message=False,"Operation interrupted"
+        try:
+            fn()
+            ok,message=True,"Done."
+        except Exception as e:
+            ok,message=False,str(e)[:400] or "Operation failed"
+            log.warning("Background operation failed: %s",type(e).__name__)
+        finally:
+            # Publish completion and release admission together.
+            with META_LOCK:
+                JOB.update(active=False,ok=ok,message=message,phase="Complete" if ok else "Failed")
+                LOCK.release()
+    try:threading.Thread(target=run,daemon=True).start()
+    except Exception:
+        with META_LOCK:JOB.update(active=False,ok=False,message="Could not start operation",phase="Failed")
+        raise
+    return {"accepted":True,"operation":accepted}
+
+def state_snapshot(role):
+    global STATE_CACHE
+    if LOCK.acquire(blocking=False):
+        try:
+            maps,mods=catalog()
+            try:
+                a=amp(); nodes=a.settings(); st=a.status(); cur=current(a,nodes)
+                if not check_map(cur):raise Error("Unexpected current map value")
+                status={"state":st,"current":cur,"verified":True}
+            except Exception as e:status={"verified":False,"error":str(e)[:300]}
+            snapshot={"demo":DEMO,"backend":mode(),"maps":maps,"mods":mods,"profiles":profiles(),"status":status}
+            with META_LOCK:
+                STATE_CACHE=snapshot
+                job=dict(JOB) if JOB else None
+            return dict(snapshot,role=role,pending=(DATA/"transaction.json").exists(),busy=False,operation=job)
+        finally:LOCK.release()
+    # Do not consult ZIPs or the backend while a transaction may move files.
+    # The last consistent catalog remains browsable, and is explicitly stale.
+    with META_LOCK:
+        cached=STATE_CACHE or {"demo":DEMO,"backend":mode(),"maps":[],"mods":[],"profiles":{},"status":{}}
+        job=dict(JOB) if JOB else None
+        status=dict(cached["status"],verified=False,error="Last known configuration; operation in progress")
+        return dict(cached,role=role,status=status,pending=(DATA/"transaction.json").exists(),busy=True,operation=job)
+
 def atomic(path,obj):
     fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".write-")
     try:
@@ -233,14 +300,17 @@ def wait_state(a,target):
     end=time.monotonic()+int(os.getenv("STANDALONE_WAIT_SECONDS","660") if isinstance(a,Standalone) else os.getenv("AMP_WAIT_SECONDS","180"))
     last=None
     while time.monotonic()<end:
-        s=a.status()
+        if isinstance(a,Standalone):
+            info=a.inspect();s=info["state"]
+            if target==0 and s==40 and isinstance(info.get("detail"),str):phase(info["detail"][:200])
+        else:s=a.status()
         if s!=last:
             log.info("Server state: %s (waiting for %s)",s,target)
             last=s
         if s==target:return
         if s==100: raise Error("Server reports failed state")
         time.sleep(2)
-    raise Error("Server did not reach expected state; no forced kill performed")
+    raise Error("Server did not reach expected state before timeout; inspect server before recovery")
 
 def safe_stop(a):
     from datetime import datetime, timezone, timedelta
@@ -360,14 +430,17 @@ def restore(a,j):
         raise Error("Standalone transaction target mismatch")
     if not isinstance(a,Standalone) and j.get("backend")=="standalone":
         raise Error("Cannot recover standalone transaction through AMP")
+    phase("Recovery: verifying server is stopped")
     s=a.status()
     if s==20: safe_stop(a)
     elif s!=0: raise Error("Cannot safely restore while server is transitioning")
     if a.status()!=0: raise Error("Server no longer stopped")
+    phase("Recovery: restoring map and mod locations")
     for name,active in j["files"].items(): move_to(name,active)
     if len(j["nodes"])==2:a.set(j["nodes"][1],j["old"][1])
     a.set(j["nodes"][0],j["old"][0])
-    if j["running"]: a.start(); wait_state(a,20)
+    if j["running"]:
+        phase("Recovery: starting previous server"); a.start(); wait_state(a,20)
     (DATA/"transaction.json").unlink()
 def switch(mapid,actor):
     if (DATA/"transaction.json").exists(): raise Error("Pending transaction; administrator recovery required")
@@ -382,26 +455,27 @@ def switch(mapid,actor):
     atomic(DATA/"transaction.json",j)
     try:
         stage="Shutdown"
-        log.info("SWITCH: %s",stage)
+        phase(stage); log.info("SWITCH: %s",stage)
         if state==20: safe_stop(a)
         if a.status()!=0: raise Error("Server no longer stopped")
         stage="Mod placement"
-        log.info("SWITCH: %s",stage)
+        phase(stage); log.info("SWITCH: %s",stage)
         for name in j["files"]: move_to(name,name in want)
         stage="Map configuration"
-        log.info("SWITCH: %s",stage)
+        phase(stage); log.info("SWITCH: %s",stage)
         if len(nodes)==1:a.set(nodes[0],mapid)
         elif m["kind"]=="Custom" or mapid.split("/")[2] not in TEMPLATE_STOCK:
             a.set(nodes[1],mapid); a.set(nodes[0],"{{CustomMap}}")
         else: a.set(nodes[0],mapid)
         if current(a,nodes)!=mapid: raise Error("Map readback failed")
         stage="Startup"
-        log.info("SWITCH: %s",stage)
+        phase(stage); log.info("SWITCH: %s",stage)
         a.start(); wait_state(a,20)
         (DATA/"transaction.json").unlink()
         audit(actor+" switched to "+mapid)
     except Exception as e:
         log.warning("SWITCH FAILED at %s: %s",stage,str(e)[:400])
+        phase("Switch failed; attempting rollback")
         try: restore(a,j); audit(actor+" switch rolled back")
         except Exception: raise Error("Switch failed; automatic rollback incomplete. Use administrator recovery after the server stabilizes.") from None
         raise Error("Switch failed; previous map and ZIP state restored: "+str(e)) from None
@@ -435,8 +509,9 @@ def init():
 def token_role(handler):
     try:
         cookie=SimpleCookie(handler.headers.get("Cookie","")); token=cookie["bm_session"].value
-        s=SESSIONS.get(token)
-        if s and s[1]>time.time(): return s[0]
+        with SESSION_LOCK:
+            s=SESSIONS.get(token)
+            if s and s[1]>time.time(): return s[0]
     except Exception: pass
     return None
 class Handler(BaseHTTPRequestHandler):
@@ -449,7 +524,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control","no-store"); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("X-Frame-Options","DENY")
         self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
         for k,v in (headers or {}).items(): self.send_header(k,v)
-        self.end_headers(); self.wfile.write(body)
+        try:self.end_headers(); self.wfile.write(body)
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):pass
     def body(self):
         n=int(self.headers.get("Content-Length","0"))
         if n<0 or n>65536: raise Error("Invalid request length")
@@ -465,26 +541,25 @@ class Handler(BaseHTTPRequestHandler):
             role=token_role(self)
             if not role:return self.reply(401,{"error":"Sign in"})
             if p=="/api/state":
-                with LOCK:
-                    maps,mods=catalog()
-                    try:
-                        a=amp(); nodes=a.settings(); st=a.status(); cur=current(a,nodes)
-                        if not check_map(cur): raise Error("Unexpected current map value")
-                        status={"state":st,"current":cur,"verified":True}
-                    except Exception as e: status={"verified":False,"error":str(e)}
-                    # Show only map metadata, never AMP credentials/config dump.
-                    return self.reply(200,{"role":role,"demo":DEMO,"backend":mode(),"maps":maps,"mods":mods,"profiles":profiles(),"status":status,"pending":(DATA/"transaction.json").exists()})
+                return self.reply(200,state_snapshot(role))
+            if p=="/api/progress":
+                return self.reply(200,{"operation":operation(),"pending":(DATA/"transaction.json").exists()})
             if p=="/api/preview":
                 mid=parse_qs(u.query).get("id",[""])[0]
-                with LOCK:
+                job=operation()
+                if job and job["active"]:raise Busy("Preview temporarily unavailable during server restart")
+                if not LOCK.acquire(timeout=1):raise Busy("Preview temporarily unavailable")
+                try:
                     maps,_=catalog(); m=next((x for x in maps if x["id"]==mid),None)
                     if not m or not m["preview"]:return self.reply(404,{"error":"No preview"})
                     source=archives()[m["archive"]] if m["archive"] else Path(os.environ["STOCK_LEVELS_DIR"])/m["stockzip"]
-                    with zipfile.ZipFile(source) as z: b=z.read(m["preview"])
+                    with zipfile.ZipFile(source) as z:b=z.read(m["preview"])
                     mime={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp"}[Path(m["preview"]).suffix.lower()]
-                    if not (b.startswith(b"\x89PNG\r\n\x1a\n") or b.startswith(b"\xff\xd8\xff") or (b[:4]==b"RIFF" and b[8:12]==b"WEBP")): raise Error("Invalid preview")
-                    return self.reply(200,b,mime)
+                    if not (b.startswith(b"\x89PNG\r\n\x1a\n") or b.startswith(b"\xff\xd8\xff") or (b[:4]==b"RIFF" and b[8:12]==b"WEBP")):raise Error("Invalid preview")
+                finally:LOCK.release()
+                return self.reply(200,b,mime)
             return self.reply(404,{"error":"Not found"})
+        except Busy as e:return self.reply(409,{"error":str(e)})
         except Exception as e: return self.reply(400,{"error":str(e)[:300]})
     def do_POST(self):
         try:
@@ -493,7 +568,7 @@ class Handler(BaseHTTPRequestHandler):
             if p=="/api/login":
                 data=self.body(); user=data.get("user"); pw=data.get("password")
                 if not isinstance(pw,str) or len(pw)>1024: raise Error("Invalid credentials")
-                with LOCK:
+                with SESSION_LOCK:
                     now=time.time(); ip=self.client_address[0]
                     count,until=ATTEMPTS.get(ip,(0,now+60))
                     if now>until: count,until=0,now+60
@@ -510,11 +585,13 @@ class Handler(BaseHTTPRequestHandler):
             role=token_role(self)
             if not role:return self.reply(401,{"error":"Sign in"})
             if p=="/api/logout":
-                c=SimpleCookie(self.headers.get("Cookie","")); SESSIONS.pop(c["bm_session"].value,None)
+                c=SimpleCookie(self.headers.get("Cookie",""))
+                with SESSION_LOCK:SESSIONS.pop(c["bm_session"].value,None)
                 return self.reply(200,{"ok":True},headers={"Set-Cookie":"bm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
             if role!="admin" and (role!="family" or p not in ("/api/switch","/api/profile")):return self.reply(403,{"error":"Administrator only"})
             if p=="/api/upload":
                 # Raw ZIP body streams to temporary file; never unpack archives.
+                if (operation() or {}).get("active"):raise Busy("Wait for the current operation")
                 name=self.headers.get("X-Filename",""); n=int(self.headers.get("Content-Length","0"))
                 if not ZIP_RE.fullmatch(name) or not 0<n<=LIMIT:raise Error("Invalid ZIP name or size")
                 if shutil.disk_usage(PARKED).free < n+64*1024*1024:
@@ -528,18 +605,24 @@ class Handler(BaseHTTPRequestHandler):
                             if not b: raise Error("Incomplete upload")
                             f.write(b); remaining-=len(b)
                     found=inspect_zip(Path(tmp))
-                    with LOCK:
+                    claim()
+                    try:
                         if (DATA/"transaction.json").exists(): raise Error("Recovery required")
                         if name.casefold() in {n.casefold() for n in archives()}: raise Error("ZIP already exists; no overwrite")
                         os.rename(tmp,PARKED/name); audit(role+" uploaded "+name)
+                    finally:LOCK.release()
                     return self.reply(200,{"ok":True,"maps":len(found)})
                 finally:
                     if os.path.exists(tmp):os.unlink(tmp)
             data=self.body()
-            with LOCK:
+            claim(); handed_off=False; response={"ok":True}
+            try:
                 if p=="/api/switch":
                     if data.get("confirm") is not True:raise Error("Restart confirmation required")
-                    switch(data.get("map"),role)
+                    if (DATA/"transaction.json").exists():raise Error("Recovery required")
+                    mid=data.get("map")
+                    if not check_map(mid):raise Error("Invalid map")
+                    response=start_job_locked(lambda:switch(mid,role),"Preparing map switch");handed_off=True
                 elif p=="/api/profile":
                     if (DATA/"transaction.json").exists():raise Error("Recovery required")
                     maps,mods=catalog(); mid=data.get("map"); selected=data.get("mods")
@@ -553,16 +636,23 @@ class Handler(BaseHTTPRequestHandler):
                     else:pr[mid]=sorted(set(selected))
                     atomic(DATA/"profiles.json",pr); audit(role+" saved profile "+mid)
                     if apply:
-                        try: switch(mid,role)
-                        except Exception as e: raise Error("Profile saved; apply failed: "+str(e)) from None
+                        def apply_profile():
+                            try:switch(mid,role)
+                            except Exception as e:raise Error("Profile saved; apply failed: "+str(e)) from None
+                        response=start_job_locked(apply_profile,"Preparing profile and restart");handed_off=True
                 elif p=="/api/recover":
                     j=load(DATA/"transaction.json",None)
                     if not j:raise Error("No pending transaction")
-                    a=amp()
-                    if tuple(j["nodes"])!=tuple(a.settings()):raise Error("Server configuration nodes changed; manual recovery needed")
-                    restore(a,j); audit(role+" recovered transaction")
+                    def recover():
+                        a=amp()
+                        if tuple(j["nodes"])!=tuple(a.settings()):raise Error("Server configuration nodes changed; manual recovery needed")
+                        restore(a,j); audit(role+" recovered transaction")
+                    response=start_job_locked(recover,"Preparing recovery");handed_off=True
                 else:return self.reply(404,{"error":"Not found"})
-            return self.reply(200,{"ok":True})
+            finally:
+                if not handed_off:LOCK.release()
+            return self.reply(202 if handed_off else 200,response)
+        except Busy as e:return self.reply(409,{"error":str(e)})
         except Exception as e:
             log.warning("Request failed: %s",type(e).__name__)
             return self.reply(400,{"error":str(e)[:400]})

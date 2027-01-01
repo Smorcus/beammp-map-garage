@@ -3,6 +3,9 @@ Run as a separate trusted component; Docker socket access is host-level authorit
 """
 import http.client
 import json
+import logging
+import calendar
+from datetime import datetime
 import os
 import re
 import socket
@@ -15,6 +18,8 @@ import time
 import tomllib
 from pathlib import Path, PurePosixPath
 
+log = logging.getLogger("standalone-controller")
+
 class ControlError(Exception): pass
 
 MAP = re.compile(r"/levels/([A-Za-z0-9_. -]+)/info\.json\Z")
@@ -22,6 +27,89 @@ MAP = re.compile(r"/levels/([A-Za-z0-9_. -]+)/info\.json\Z")
 def valid_map(value):
     m = MAP.fullmatch(value) if isinstance(value, str) and len(value)<=100 else None
     return bool(m and m[1] not in ('.', '..'))
+
+# Docker timestamps are UTC RFC3339Nano; preserve nanosecond precision so
+# entries replayed within the same second as Stop cannot count as fresh.
+def docker_log_stamp(line):
+    m=re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z (.*)",line)
+    if not m:return None
+    try:stamp=calendar.timegm(datetime.strptime(m[1],"%Y-%m-%dT%H:%M:%S").timetuple())*10**9+int((m[2] or "").ljust(9,"0"))
+    except ValueError:return None
+    return stamp,m[3]
+
+def log_text(body,tty):
+    if tty:return body.decode("utf-8","replace")
+    # Docker non-TTY stream: 8-byte header, big-endian payload length.
+    chunks=[]; i=0
+    while i<len(body):
+        if len(body)-i<8 or body[i] not in (1,2) or body[i+1:i+4]!=b"\0\0\0":
+            raise ControlError("Invalid Docker log frame")
+        n=int.from_bytes(body[i+4:i+8],"big")
+        if i+8+n>len(body):raise ControlError("Truncated Docker log frame")
+        if body[i]==1:chunks.append(body[i+8:i+8+n])
+        i+=8+n
+    return b"".join(chunks).decode("utf-8","replace")
+
+def shutdown_sequence(entries,require_exit):
+    step=-1;completed=None
+    for stamp,contents in entries:
+        if contents=="> exit":
+            step=0;completed=None;continue
+        info=re.fullmatch(r"\[\d{2}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\] \[INFO\] (.*)",contents)
+        if not info:continue
+        msg=info[1]
+        if msg.startswith("BeamMP Server v") or msg.startswith("ALL SYSTEMS STARTED"):
+            step=-1;completed=None;continue
+        if msg=="gracefully shutting down":
+            step=1 if step==0 or not require_exit else -1;completed=None
+        elif re.fullmatch(r"Subsystem \d+/\d+ shutting down",msg):
+            step=step+1 if 1<=step<=9 and msg==f"Subsystem {step}/9 shutting down" else -1
+        elif msg=="Shutdown.":
+            completed=(stamp,contents) if step==10 else None;step=-1
+    return completed
+
+def shutdown_marker(text,started,now):
+    # Exact observed ich777 stdout sequence, fresh exit and every subsystem.
+    entries=[];last=started
+    for line in text.splitlines():
+        parsed=docker_log_stamp(line.rstrip("\r"))
+        if not parsed:continue
+        stamp,contents=parsed
+        if stamp<=started:continue
+        if stamp>now or stamp<last:return None
+        last=stamp;entries.append((stamp,contents))
+    return shutdown_sequence(entries,require_exit=True)
+
+class LogCursor:
+    """Corroborate Docker output against bytes appended to the real Server.log.
+    The wrapper tails old logs at startup, so Docker timestamps alone are not
+    enough. Rotation, truncation, changed anchor or oversized data disable it.
+    """
+    def __init__(self,path):
+        self.path=Path(path)
+        fd=self.open()
+        try:
+            s=os.fstat(fd);self.identity=(s.st_dev,s.st_ino);self.offset=s.st_size
+            self.anchor=os.pread(fd,min(256,self.offset),max(0,self.offset-256))
+            if len(self.anchor)!=min(256,self.offset):raise ControlError("Server log changed")
+        finally:os.close(fd)
+    def open(self):
+        fd=os.open(self.path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd);raise ControlError("Server log is not a regular file")
+        return fd
+    def marker(self):
+        fd=self.open()
+        try:
+            s=os.fstat(fd)
+            if (s.st_dev,s.st_ino)!=self.identity or not 0<=s.st_size-self.offset<=2*1024*1024:raise ControlError("Server log rotated, shrank or grew too large")
+            if os.pread(fd,len(self.anchor),self.offset-len(self.anchor))!=self.anchor:raise ControlError("Server log was rewritten")
+            body=os.pread(fd,s.st_size-self.offset,self.offset)
+        finally:os.close(fd)
+        # Exclude an incomplete pre-stop line and trailing unflushed line.
+        if self.anchor and not self.anchor.endswith(b"\n"):body=body.partition(b"\n")[2]
+        body=body[:body.rfind(b"\n")+1]
+        return shutdown_sequence(enumerate(body.decode("utf-8","replace").splitlines()),require_exit=False)
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path, timeout=15):
@@ -33,12 +121,17 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
 class DockerControl:
-    def __init__(self, name, root, target_dir, resources='Resources', sock='/var/run/docker.sock', profile='direct'):
+    def __init__(self, name, root, target_dir, resources='Resources', sock='/var/run/docker.sock', profile='direct', shutdown_fallback=False, stop_wait=660, log_path=None):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name):
             raise ControlError('Invalid target container name')
         self.sock, self.root, self.target_dir, self.resources = sock, str(root), str(PurePosixPath(target_dir)), resources
         if profile not in ('direct','ich777'):raise ControlError('Unknown Docker target profile')
         self.profile=profile
+        if shutdown_fallback and profile!='ich777':raise ControlError('Shutdown fallback is only supported for the ich777 profile')
+        if not 1<=stop_wait<=3600:raise ControlError('Invalid standalone wait interval')
+        self.shutdown_fallback=shutdown_fallback;self.stop_wait=stop_wait;self.log_path=log_path
+        self.log_cursor=None
+        self.stop_detail=None
         self.api=""
         version=self.request("GET","/version")
         versions=(version.get("ApiVersion",""),version.get("MinAPIVersion","1.42"))
@@ -54,18 +147,20 @@ class DockerControl:
         self.identity='docker:'+self.id
         self.worker=None; self.stop_error=False
         self.inspect()
-    def request(self,method,path,timeout=15):
+    def request(self,method,path,timeout=15,raw=False):
         c=UnixHTTP(self.sock,timeout)
         try:
             c.request(method,self.api+path)
-            r=c.getresponse(); body=r.read(8*1024*1024)
+            r=c.getresponse(); body=r.read(8*1024*1024+1)
+            if len(body)>8*1024*1024:raise ControlError("Docker response too large")
             if r.status not in (200,204,304): raise ControlError('Docker request failed (HTTP '+str(r.status)+')')
-            return json.loads(body) if body else None
+            return body if raw else json.loads(body) if body else None
         finally:c.close()
     def inspect(self):
         d=self.request('GET','/containers/'+self.id+'/json')
         if d.get('Id')!=self.id: raise ControlError('Docker target identity changed')
         config=d['Config']; mounts=d.get('Mounts',[])
+        self.tty=config.get('Tty') is True
         if not any(m.get('Type')=='bind' and m.get('Source')==self.root and m.get('Destination')==self.target_dir and m.get('RW') for m in mounts):
             raise ControlError('Target container does not have the expected writable server directory bind')
         for m in mounts:
@@ -104,24 +199,84 @@ class DockerControl:
             if self.profile=='ich777':
                 # Container PID 1 may be running an update or sleeping on failure.
                 # Require the actual BeamMP process, not just a healthy wrapper.
-                top=self.request('GET','/containers/'+self.id+'/top?ps_args=-eo%20pid%2Ccomm')
-                titles=top.get('Titles',[])
-                column=next((i for i,t in enumerate(titles) if t in ('COMMAND','CMD','COMM')),None)
-                if column is None:raise ControlError('Unexpected Docker process listing')
-                count=sum(1 for row in top.get('Processes',[]) if len(row)>column and row[column]=='BeamMP-Server')
-                if count!=1:return 10
+                if self.beam_pid() is None:return 10
             return 20
         return 100 if state=='dead' else 40
+    def beam_pid(self):
+        top=self.request('GET','/containers/'+self.id+'/top?ps_args=-eo%20pid%2Ccomm')
+        titles=top.get('Titles',[])
+        column=next((i for i,t in enumerate(titles) if t in ('COMMAND','CMD','COMM')),None)
+        if column is None or 'PID' not in titles:raise ControlError('Unexpected Docker process listing')
+        pid=titles.index('PID')
+        pids=[row[pid] for row in top.get('Processes',[]) if len(row)>max(column,pid) and row[column]=='BeamMP-Server']
+        return str(pids[0]) if len(pids)==1 and str(pids[0]).isdigit() else None
+    def signature(self):
+        # No fallback against a recreated/restarted target, an updater, or a
+        # different BeamMP PID. Revalidate the profile and mount too.
+        s=self.inspect()
+        if s.get('Status')!='running' or not s.get('Running') or s.get('Paused') or s.get('Restarting'):return None
+        if not s.get('StartedAt') or not s.get('Pid'):return None
+        pid=self.beam_pid()
+        return (s['StartedAt'],s['Pid'],pid) if pid else None
+    def fresh_marker(self,started):
+        path=f'/containers/{self.id}/logs?stdout=1&stderr=0&timestamps=1&since={started//10**9}&tail=512'
+        body=self.request('GET',path,raw=True)
+        marker=shutdown_marker(log_text(body,self.tty),started,time.time_ns())
+        appended=self.log_cursor.marker()
+        return marker if marker and appended and marker[1]==appended[1] else None
+    def monitor_shutdown(self,request,signature,started,deadline):
+        observed=None
+        try:
+            while request.is_alive() and time.monotonic()<deadline:
+                if self.signature()!=signature:
+                    self.stop_detail='Graceful stop pending; process identity changed, fallback disabled'
+                    return
+                marker=self.fresh_marker(started)
+                if marker is not None:
+                    if observed is None or observed[0]!=marker:
+                        observed=(marker,time.monotonic())
+                        self.stop_detail='BeamMP reported shutdown; allowing 60 seconds for cleanup'
+                        log.info("Fresh BeamMP shutdown sequence detected; allowing 60 seconds for cleanup")
+                    if time.monotonic()-observed[1]>=60:
+                        # Recheck just before kill. Only one attempt within the
+                        # original stop window, never on timeout alone.
+                        if (time.monotonic()<deadline and request.is_alive()
+                            and self.signature()==signature and self.fresh_marker(started)==marker
+                            and request.is_alive() and time.monotonic()<deadline):
+                            self.stop_detail='Terminating stuck container after verified shutdown sequence'
+                            log.warning("BeamMP still running after shutdown grace period; terminating pinned ich777 container")
+                            self.request('POST','/containers/'+self.id+'/kill?signal=SIGKILL')
+                        return
+                else:
+                    observed=None
+                time.sleep(2)
+        except Exception:
+            self.stop_detail='Graceful stop pending; shutdown evidence unavailable, fallback disabled'
+            log.warning("Shutdown fallback unavailable; waiting for natural stop")
     def stop(self):
         if self.status()!=20: raise ControlError('Target is not running normally')
-        self.stop_error=False
-        def stop():
+        self.stop_error=False;self.stop_detail='Graceful shutdown requested'
+        signature=None;self.log_cursor=None
+        if self.shutdown_fallback:
+            try:
+                self.log_cursor=LogCursor(self.log_path)
+                signature=self.signature()
+            except Exception:
+                self.stop_detail="Graceful stop pending; cannot establish fresh log/process baseline"
+                log.warning("Cannot establish shutdown log/process baseline; fallback disabled")
+        def stop_request():
             try:self.request('POST','/containers/'+self.id+'/stop?t=-1'+('&signal=SIGTERM' if self.profile=='ich777' else ''),timeout=None)
             except Exception:self.stop_error=True
-        self.worker=threading.Thread(target=stop,daemon=True);self.worker.start()
+        def supervise():
+            started=time.time_ns();deadline=time.monotonic()+self.stop_wait
+            request=threading.Thread(target=stop_request,daemon=True)
+            request.start()
+            if signature:self.monitor_shutdown(request,signature,started,deadline)
+            request.join()
+        self.worker=threading.Thread(target=supervise if signature else stop_request,daemon=True);self.worker.start()
     def start(self):
         if self.status()!=0:raise ControlError('Target not stopped')
-        self.stop_error=False
+        self.stop_error=False;self.stop_detail=None
         self.request('POST','/containers/'+self.id+'/start')
 
 class SystemdControl:
@@ -213,7 +368,7 @@ class Controller:
         if set(req)!=({'op','map'} if op=='set_map' else {'op'}):raise ControlError('Invalid request fields')
         if op=='inspect':
             _,_,value,p=self.read();s=p.stat()
-            return {'state':self.backend.status(),'map':value,'identity':self.backend.identity,'resource_inode':[s.st_dev,s.st_ino]}
+            return {'state':self.backend.status(),'map':value,'identity':self.backend.identity,'resource_inode':[s.st_dev,s.st_ino],'detail':getattr(self.backend,'stop_detail',None)}
         if op=='set_map':self.set_map(req['map'])
         elif op=='stop':self.backend.stop()
         elif op=='start':self.backend.start()
@@ -249,8 +404,9 @@ def rpc(path,req):
     return data
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     root=Path(os.environ['SERVER_DIR']); mode=os.environ['CONTROLLER_MODE']; resources=os.getenv('SERVER_RESOURCES_SUBDIR','Resources')
-    if mode=='docker':backend=DockerControl(os.environ['TARGET_CONTAINER'],os.environ['TARGET_HOST_DIR'],os.environ['TARGET_CONTAINER_DIR'],resources,profile=os.getenv('TARGET_PROFILE','direct'))
+    if mode=='docker':backend=DockerControl(os.environ['TARGET_CONTAINER'],os.environ['TARGET_HOST_DIR'],os.environ['TARGET_CONTAINER_DIR'],resources,profile=os.getenv('TARGET_PROFILE','direct'),shutdown_fallback=os.getenv('STANDALONE_SHUTDOWN_WORKAROUND','0')=='1',stop_wait=int(os.getenv('STANDALONE_WAIT_SECONDS','660')),log_path=root/'Server.log')
     elif mode=='systemd':backend=SystemdControl(os.environ['TARGET_SERVICE'],root)
     else:raise ControlError('Invalid controller mode')
     controller=Controller(backend,root,resources)

@@ -23,7 +23,15 @@ def api(path,data=None):
     with client.open(req,timeout=10) as r:return json.load(r)
 assert api("login",{"user":"family","password":"demo-test-family-only"})["role"]=="family"
 assert api("state")["demo"]
-assert api("profile",{"map":"/levels/demo_circuit/info.json","mods":[],"apply":True,"confirm":True})["ok"]
+job_id=api("profile",{"map":"/levels/demo_circuit/info.json","mods":[],"apply":True,"confirm":True})["operation"]["id"]
+for _ in range(60):
+    job=api("progress")["operation"]
+    assert job["id"]==job_id
+    if not job["active"]:
+        assert job["ok"],job
+        break
+    time.sleep(1)
+else:raise SystemExit("Operation did not finish")
 assert api("state")["status"]["current"]=="/levels/demo_circuit/info.json"
 print("Non-root read-only Docker demo smoke test passed")
 PY

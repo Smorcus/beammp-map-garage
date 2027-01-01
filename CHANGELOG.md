@@ -2,7 +2,10 @@
 
 - Add optional fixed-target standalone controller for Docker and systemd, preserving the existing AMP backend.
 - Support direct TOML map changes with stopped-state and readback checks, local socket isolation, and target-bound rollback.
-- Add standalone tests and deployment instructions. Live standalone BeamMP validation is pending.
+- Add standalone tests and deployment instructions. On real ich777/Unraid, timeout and administrator recovery passed after a manually resolved BeamMP shutdown hang; live automatic fallback and map switching are pending.
+- Run switch, profile apply/restart, and recovery in background jobs; keep login and progress responsive, keep mutation locking, and recover from interrupted transactions.
+- Opt-in ich777-only stuck shutdown fallback with fresh Docker stdout and appended Server.log corroboration, same running generation/PID checks, and a 60-second grace period before a single kill attempt. No generic Docker or systemd force-stop.
+- Add shutdown sequence, stale log/replay, process identity, timeout, and background-operation regression tests; real Docker smoke test uses a synthetic stuck server.
 
 # Changelog
 

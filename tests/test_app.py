@@ -1,4 +1,4 @@
-import json, os, tempfile, unittest, zipfile, threading, urllib.request, urllib.error, io, base64
+import json, os, tempfile, unittest, zipfile, threading, urllib.request, urllib.error, io, base64, time
 from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -10,7 +10,7 @@ class Tests(unittest.TestCase):
         self.env=patch.dict(os.environ,{"ADMIN_PASSWORD":"admin-unique-123","FAMILY_PASSWORD":"family-unique-123"})
         self.env.start()
         self.patch=patch.multiple(app,ROOT=self.root/"res",DATA=self.root/"data",ACTIVE=self.root/"res/Client",PARKED=self.root/"res/MapManagerDisabled",DEMO=True)
-        self.patch.start();app.CACHE.clear();app.SESSIONS.clear()
+        self.patch.start();app.CACHE.clear();app.SESSIONS.clear();app.ATTEMPTS.clear();app.JOB=None;app.STATE_CACHE=None
         app.Mock.config={"Map":app.path_for("west_coast_usa"),"CustomMap":""};app.Mock.state=20;app.init()
         self.add("vehicle.zip","vehicles/car/info.json")
         self.add("other-map.zip","levels/other/info.json")
@@ -60,7 +60,20 @@ class Tests(unittest.TestCase):
             headers={"X-Map-Manager":"1","Content-Type":"application/json"}
             if cookie:headers["Cookie"]=cookie
             r=urllib.request.Request(base+path,None if data is None else json.dumps(data).encode(),headers)
-            return urllib.request.urlopen(r)
+            return urllib.request.urlopen(r,timeout=3)
+        def finish(path,data,cookie):
+            with req(path,data,cookie) as r:
+                self.assertEqual(r.status,202)
+                job=json.load(r)["operation"]["id"]
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                with req("/api/progress",cookie=cookie) as r:result=json.load(r)["operation"]
+                self.assertEqual(result["id"],job)
+                if not result["active"]:
+                    self.assertTrue(result["ok"],result)
+                    return
+                time.sleep(.01)
+            self.fail("Background operation did not complete")
         try:
             with self.assertRaises(urllib.error.HTTPError) as e:req("/api/state")
             self.assertEqual(e.exception.code,401)
@@ -76,16 +89,14 @@ class Tests(unittest.TestCase):
                          {"map":"invalid","mods":[]}):
                 with self.assertRaises(urllib.error.HTTPError) as e:req("/api/profile",data,cookie)
                 self.assertEqual(e.exception.code,400)
-            with req("/api/profile",{"map":app.path_for("italy"),"mods":[],"apply":True,"confirm":True},cookie) as r:
-                self.assertTrue(json.load(r)["ok"])
+            finish("/api/profile",{"map":app.path_for("italy"),"mods":[],"apply":True,"confirm":True},cookie)
             self.assertTrue((app.PARKED/"vehicle.zip").exists())
-            with req("/api/profile",{"map":app.path_for("italy"),"mods":["vehicle.zip"],"apply":True,"confirm":True},cookie) as r:
-                self.assertTrue(json.load(r)["ok"])
+            finish("/api/profile",{"map":app.path_for("italy"),"mods":["vehicle.zip"],"apply":True,"confirm":True},cookie)
             self.assertTrue((app.ACTIVE/"vehicle.zip").exists())
             for endpoint in ("/api/upload","/api/recover"):
                 with self.assertRaises(urllib.error.HTTPError) as e:req(endpoint,{},cookie)
                 self.assertEqual(e.exception.code,403)
-            with req("/api/switch",{"map":app.path_for("italy"),"confirm":True},cookie) as r:self.assertTrue(json.load(r)["ok"])
+            finish("/api/switch",{"map":app.path_for("italy"),"confirm":True},cookie)
             with req("/api/login",{"user":"admin","password":"admin-unique-123"}) as r:admin=r.headers["Set-Cookie"].split(";")[0]
             buf=io.BytesIO()
             img=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII=")
@@ -101,6 +112,71 @@ class Tests(unittest.TestCase):
             self.assertEqual(e.exception.code,400)
 
         finally:srv.shutdown();srv.server_close();t.join()
+    def test_background_timeout_keeps_login_and_progress_responsive(self):
+        srv=ThreadingHTTPServer(("127.0.0.1",0),app.Handler)
+        thread=threading.Thread(target=srv.serve_forever,daemon=True);thread.start()
+        base="http://127.0.0.1:"+str(srv.server_port)
+        entered,release=threading.Event(),threading.Event()
+        fake=app.Mock()
+        def stop():app.Mock.state=40
+        fake.stop=stop
+        original_wait=app.wait_state
+        def wait(a,target):
+            if target==0:
+                entered.set()
+                if not release.wait(5):raise app.Error("Test operation was not released")
+                raise app.Error("Simulated shutdown timeout")
+            return original_wait(a,target)
+        def request(path,data=None,cookie=None):
+            headers={"X-Map-Manager":"1","Content-Type":"application/json"}
+            if cookie:headers["Cookie"]=cookie
+            req=urllib.request.Request(base+"/api/"+path,None if data is None else json.dumps(data).encode(),headers)
+            with urllib.request.urlopen(req,timeout=2) as r:
+                return r.status,json.load(r),r.headers.get("Set-Cookie")
+        def login(role):
+            return request("login",{"user":role,"password":role+"-unique-123"})[2].split(";")[0]
+        def finished(cookie,jid):
+            for _ in range(200):
+                job=request("progress",cookie=cookie)[1]["operation"]
+                self.assertEqual(job["id"],jid)
+                if not job["active"]:return job
+                time.sleep(.01)
+            self.fail("Job did not complete")
+        try:
+            with patch.object(app,"amp",return_value=fake),patch.object(app,"wait_state",side_effect=wait):
+                family=login("family")
+                self.assertTrue(request("state",cookie=family)[1]["status"]["verified"])
+                code,data,_=request("switch",{"map":app.path_for("italy"),"confirm":True},family)
+                self.assertEqual(code,202);self.assertTrue(entered.wait(2))
+                self.assertTrue((app.DATA/"transaction.json").is_file())
+                # Previous code blocked both of these requests behind the switch.
+                admin=login("admin")
+                stale=request("state",cookie=admin)[1]
+                self.assertTrue(stale["busy"]);self.assertFalse(stale["status"]["verified"])
+                self.assertEqual(stale["status"]["current"],app.path_for("west_coast_usa"))
+                job=request("progress",cookie=admin)[1]["operation"]
+                self.assertEqual(job["phase"],"Shutdown");self.assertTrue(job["active"])
+                for endpoint,payload in (("switch",{"map":app.path_for("utah"),"confirm":True}),("profile",{"map":app.path_for("italy"),"mods":[]}),("recover",{})):
+                    with self.assertRaises(urllib.error.HTTPError) as exc:request(endpoint,payload,admin)
+                    self.assertEqual(exc.exception.code,409)
+                with self.assertRaises(urllib.error.HTTPError) as exc:request("recover",{},family)
+                self.assertEqual(exc.exception.code,403)
+                self.assertTrue((app.ACTIVE/"other-map.zip").exists())
+                self.assertEqual(fake.get("Map"),app.path_for("west_coast_usa"))
+                release.set()
+                job=finished(admin,data["operation"]["id"]);self.assertFalse(job["ok"])
+                self.assertTrue((app.DATA/"transaction.json").is_file())
+                self.assertFalse(request("state",cookie=family)[1]["busy"])
+                app.Mock.state=0
+                code,data,_=request("recover",{},admin);self.assertEqual(code,202)
+                self.assertTrue(finished(admin,data["operation"]["id"])["ok"])
+                self.assertFalse((app.DATA/"transaction.json").exists())
+                self.assertEqual(fake.status(),20);self.assertEqual(fake.get("Map"),app.path_for("west_coast_usa"))
+                self.assertTrue((app.ACTIVE/"other-map.zip").exists())
+        finally:
+            release.set()
+            srv.shutdown();srv.server_close();thread.join()
+
     def test_amp_wire_contract(self):
         calls=[];config={"Meta.GenericModule.Map":app.path_for("italy"),"Meta.GenericModule.CustomMap":None}
         class Fake(BaseHTTPRequestHandler):

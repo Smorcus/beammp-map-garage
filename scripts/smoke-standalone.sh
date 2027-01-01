@@ -39,7 +39,15 @@ for _ in range(30):
 else:raise SystemExit("Controller not verified")
 assert state["backend"]=="standalone"
 assert state["status"]["current"]=="/levels/italy/info.json"
-assert api("switch",{"map":"/levels/utah/info.json","confirm":True})["ok"]
+job_id=api("switch",{"map":"/levels/utah/info.json","confirm":True})["operation"]["id"]
+for _ in range(60):
+    job=api("progress")["operation"]
+    assert job["id"]==job_id
+    if not job["active"]:
+        assert job["ok"],job
+        break
+    time.sleep(1)
+else:raise SystemExit("Operation did not finish")
 assert api("state")["status"]["current"]=="/levels/utah/info.json"
 PY
 grep -F 'Map = "/levels/utah/info.json"' "$dir/server/ServerConfig.toml"

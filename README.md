@@ -3,18 +3,18 @@
 ![Map Garage icon](assets/icon.svg)
 
 **Status: v0.1.0-beta.1 published; standalone backend under development.** Independent project, not affiliated with BeamMP, BeamNG, CubeCoders or Unraid. Read the [security guidance](SECURITY.md) before a live install.
-A small, self-hosted map and mod dashboard for privately managed BeamMP servers. It runs beside CubeCoders AMP, not inside it. No external web service, Docker socket, SSH, or public-facing account is needed.
+A small, self-hosted map and mod dashboard for privately managed BeamMP servers. The default AMP mode runs beside CubeCoders AMP, not inside it. The dashboard itself needs no Docker socket, SSH, external web service, or public-facing account; the optional standalone Docker controller separately uses the Docker socket.
 
 ## Server management modes
 
-AMP remains the default. An experimental standalone controller supports dedicated Docker containers and native systemd services without AMP. See [standalone setup, limitations and security requirements](docs/STANDALONE.md). This new mode has not yet been exercised with a live BeamMP server.
+AMP remains the default. An experimental standalone controller supports dedicated Docker containers and native systemd services without AMP. See [standalone setup, limitations and security requirements](docs/STANDALONE.md). On a real ich777/Unraid installation, timeout protection and administrator recovery have been validated; the new optional shutdown fallback still needs a real-server retest.
 
 ## What it does
 - Lists stock maps from the documented BeamMP map paths; optionally discovers additional official maps and images from a read-only BeamNG game levels ZIP directory.
 - Discovers custom maps in both active and staged ZIPs using `levels/<map>/info.json`. Reads titles and embedded raster previews without extracting archives. Missing previews use a neutral placeholder.
 - Admin uploads ZIPs directly to a disabled staging directory. No existing archive is overwritten. Family users can browse maps, change installed mod profiles, and apply/restart, but cannot upload mods or recover transactions.
 - Each map can have an explicit client ZIP profile; its own custom map archive is mandatory. Default profile keeps currently active non-map ZIPs, excluding other discovered map archives. Dependencies are not inferred; configure them explicitly.
-- Switches via AMP stop -> wait for Stopped -> move ZIPs -> update AMP configuration -> read back -> start -> wait for Ready. A transaction journal records the previous configuration and ZIP locations; on a failure the manager attempts rollback. If rollback cannot be confirmed, the next switch is blocked until an administrator recovers it.
+- Switches via AMP stop -> wait for Stopped -> move ZIPs -> update AMP configuration -> read back -> start -> wait for Ready. A single background job carries out switch, apply-and-restart, and recovery while login and progress remain available. A transaction journal records the previous configuration and ZIP locations; on a failure the manager attempts rollback. If rollback cannot be confirmed, the next switch is blocked until an administrator recovers it.
 - No files are removed from the library. Only ZIPs are moved between `Resources/Client` and `Resources/MapManagerDisabled`. Server-side Lua plugins are untouched.
 
 ## 1. Try the isolated demo first (Unraid)
@@ -109,8 +109,8 @@ Published references (checked December 29, 2026):
 - BeamMP stock map paths: https://docs.beammp.dev/en/server-owners/configuration.html
 - Community AMP state mapping: https://github.com/soynx/amp-cubecoders-exporter/blob/main/examples/grafana-dashboard.json — 0 Stopped, 20 Ready, 100 Failed.
 
-Live verification (December 2026): the original dashboard and subsequent patches were exercised on one real Unraid/AMP deployment using the instance-specific ADS proxy, including GetConfig readback, map switches, mod placement, rollback/recovery, and successful connection to a custom map. The BeamMP Linux v3.9.3 shutdown workaround was also tested end-to-end. The source in this release candidate adds hardening and automated regression tests; it must be tested again as a clean installation before a stable release. The automated suite uses mock AMP HTTP calls and simulated lifecycle transitions; it does not contact a real AMP instance. GitHub Actions passed all nine Python tests, JavaScript syntax checking, the Docker image build, and a fresh non-root/read-only demo installation including a family profile apply/restart in [test run 1](https://github.com/Smorcus/beammp-map-garage/actions/runs/53042518537). This does not replace a clean live AMP/Unraid test of the hardened candidate. Python app and JavaScript syntax were checked, and automated tests can be rerun with:
+Live verification (December 2026): the original dashboard and subsequent patches were exercised on one real Unraid/AMP deployment using the instance-specific ADS proxy, including GetConfig readback, map switches, mod placement, rollback/recovery, and successful connection to a custom map. The BeamMP Linux v3.9.3 shutdown workaround was also tested end-to-end. The standalone preview adds hardening, background restart progress, and automated regression tests; it needs a real-server retest before a stable release. The automated suite uses mock AMP HTTP calls and simulated lifecycle transitions; it does not contact a real AMP instance. GitHub Actions passed all nine Python tests, JavaScript syntax checking, the Docker image build, and a fresh non-root/read-only demo installation including a family profile apply/restart in [test run 1](https://github.com/Smorcus/beammp-map-garage/actions/runs/53042518537). This does not replace a clean live AMP/Unraid test of the hardened candidate. Python app and JavaScript syntax were checked, and automated tests can be rerun with:
 ```sh
 python -m unittest discover -s tests -v
 ```
-Python 3.12+; no third-party Python dependencies. To test a built image: `bash scripts/smoke-docker.sh beammp-map-garage:local`. See [Unraid template staging](unraid/README.md) for the release workflow.
+The standalone preview also includes direct-Docker and guarded ich777 shutdown/restart smoke tests using simulated BeamMP processes. Python 3.12+; no third-party Python dependencies. To test a built image: `bash scripts/smoke-docker.sh beammp-map-garage:local`. See [Unraid template staging](unraid/README.md) for the release workflow.

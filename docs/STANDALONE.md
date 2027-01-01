@@ -10,7 +10,7 @@ The existing AMP backend remains the default. Standalone mode is for an existing
 - A controller configured for one Docker container pins that container's ID; recreate the controller after deliberately replacing the target. A systemd controller binds to a single unit. A transaction journal pins that identity. If the target has changed, do not remove a pending journal to force recovery.
 - Disable external auto-updaters, manual map edits, scheduled starts and any competing controller while switching. A race with an external administrator cannot be prevented. The app checks that the dashboard and controller see the same Resources inode and checks stopped state before ZIP/config changes.
 - Environment variables override BeamMP TOML settings, and some Docker images regenerate configuration on launch. The controller rejects common map/resource environment overrides and incompatible bind/working directories. Admin must verify the image uses the actual mounted TOML unchanged (not an entrypoint-generated file, alternate config, wrapper or command-line override). Not all BeamMP images are compatible. Never point this at an AMP container.
-- Docker's stop API is sent with infinite timeout (`t=-1`), honoring the container's configured stop signal. The dashboard times out separately, never force kills standalone servers, and leaves the journal pending if shutdown cannot be confirmed. If a server hangs, investigate the target logs and safely resolve it manually before admin recovery. No automatic workaround for the BeamMP shutdown hang in standalone mode yet.
+- Docker's stop API is sent with infinite timeout (`t=-1`), honoring the container's configured stop signal. The dashboard times out separately and leaves the journal pending if safe shutdown cannot be confirmed. Forced termination is disabled by default; the only optional exception is the guarded ich777 workaround described below. Generic Docker and systemd never force-kill. If a server hangs without verified shutdown evidence, investigate the target logs and resolve it manually before admin recovery.
 - Docker running with a healthy healthcheck (if supplied) or native service running is the best available readiness indication; it is **not** proof that BeamMP is accepting clients or loaded the requested map. Verify in game.
 
 ## Existing Docker server on Unraid or Linux
@@ -89,7 +89,7 @@ Run the dashboard as an unprivileged user with that group, `SERVER_BACKEND=stand
 
 ## ich777 BeamNG-MP on Unraid (experimental compatibility profile)
 
-The startup scripts inspected from an existing installation use `DATA_DIR=/beamngmp`, change into that directory, retain an existing TOML file, and launch BeamMP under tmux when the web manager is enabled. They check for updates at every start; back up the entire server directory, including the binary and version marker, before the first test. The wrapper's SIGTERM handler sends the console command `exit` and waits; if shutdown hangs, the controller never forces a kill. Do not use the web manager or Docker UI to restart the server simultaneously.
+The startup scripts inspected from an existing installation use `DATA_DIR=/beamngmp`, change into that directory, retain an existing TOML file, and launch BeamMP under tmux when the web manager is enabled. They check for updates at every start; back up the entire server directory, including the binary and version marker, before the first test. The wrapper's SIGTERM handler sends the console command `exit` and waits. The optional shutdown workaround below can address the observed BeamMP exit hang. Do not use the web manager or Docker UI to restart the server simultaneously.
 
 With a dedicated existing ich777 container, verified startup scripts and no custom scripts or alternate launch arguments, set in the standalone Compose environment:
 
@@ -103,4 +103,27 @@ PUID=99
 PGID=100
 ```
 
-Substitute actual paths and ownership. The controller validates the image name, stock entrypoint, empty command and GAME_PARAMS, DATA_DIR, ENABLE_WEBMANAGER=true, and the single expected bind mount. It explicitly sends SIGTERM with infinite Docker stop timeout and uses Docker's process-list API to avoid mistaking the updater or wrapper for a running BeamMP server. This is a process check, not a game readiness guarantee. Custom scripts baked into a modified image or written into the container cannot be independently ruled out; the administrator must verify them. This profile is based on the observed startup scripts and still needs a live test. It does not install or change the ich777 container itself.
+Substitute actual paths and ownership. The controller validates the image name, stock entrypoint, empty command and GAME_PARAMS, DATA_DIR, ENABLE_WEBMANAGER=true, and the single expected bind mount. It explicitly sends SIGTERM with infinite Docker stop timeout and uses Docker's process-list API to avoid mistaking the updater or wrapper for a running BeamMP server. This is a process check, not a game readiness guarantee. Custom scripts baked into a modified image or written into the container cannot be independently ruled out; the administrator must verify them. This profile is based on the observed startup scripts. A real Unraid ich777 deployment running BeamMP 3.9.3 validated detection, graceful-stop delivery, timeout/journal preservation, and administrator recovery after a manual container kill. The new automatic workaround still needs an end-to-end test on that real server. This profile does not install or change the ich777 container itself.
+
+### Optional verified-shutdown fallback (ich777 only)
+
+If you reproduce the BeamMP 3.9.3 hang (the server prints its full shutdown sequence but its process remains alive), back up the server and opt in explicitly in the standalone Compose environment:
+
+```dotenv
+TARGET_PROFILE=ich777
+STANDALONE_SHUTDOWN_WORKAROUND=1
+STANDALONE_WAIT_SECONDS=660
+```
+
+Leave this off on other images and if graceful stops work normally. In this mode the controller:
+
+1. Pins the Docker container ID and captures its running generation (Docker start timestamp, main PID, and unique BeamMP PID) plus the current byte position and inode of the actual `Server.log`.
+2. Requests the ordinary graceful SIGTERM stop with no Docker timeout kill. It watches bounded timestamped Docker stdout and checks independently that the shutdown sequence was appended to `Server.log` after the captured position. This guards against old shutdown messages replayed by the wrapper's startup log tail.
+3. Requires a fresh exact `> exit`, graceful-shutdown message, the ordered nine subsystem shutdown messages, and final `Shutdown.` from the observed BeamMP format. It waits **at least 60 seconds after observing this evidence**. Immediately before a single SIGKILL request it revalidates the process identity, fresh shutdown evidence, active stop request, and operation deadline.
+4. Waits for the stop request to finish and for Docker to confirm the container is stopped, with no active PID or restarting state, before the dashboard moves any ZIPs or changes TOML. If the evidence is missing, logs are unavailable/rotated, the identity changes, or the deadline passes, it does **not** force-stop on timeout alone.
+
+Force-killing can interrupt unfinished cleanup even after Shutdown is printed. This is an opt-in compatibility workaround, not proof that all server writes are complete. Use only a dedicated backed-up server and trusted mods, and do not operate it simultaneously from another manager. If the server's format changes or it exits while a wrapper remains stuck, the fallback may refuse to kill; manually investigate and use journal recovery.
+
+Map switch, apply-and-restart, and administrator recovery now run in a single background job. The dashboard remains responsive: users can sign in, refresh, inspect the last consistent map/mod catalog and see live progress. Switches and other mutations are blocked during a job. Previews may be temporarily unavailable on a newly loaded page while files are being changed. The browser does not have to remain open; after a dashboard process restart, an unfinished journal still requires administrator recovery. Do not recreate either manager component mid-operation.
+
+For clients integrating the private dashboard HTTP API, restart/recovery POSTs return HTTP 202 with an operation ID; poll authenticated `GET /api/progress` until the operation is no longer active, then check its `ok` and refresh `GET /api/state`. A concurrent mutation is rejected with HTTP 409.

@@ -19,3 +19,5 @@ jobs:
       - run: bash scripts/smoke-docker.sh beammp-map-garage:ci
 
       - run: bash scripts/smoke-standalone.sh beammp-map-garage:ci
+
+      - run: bash scripts/smoke-ich777-fallback.sh beammp-map-garage:ci
